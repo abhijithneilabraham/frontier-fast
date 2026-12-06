@@ -1,6 +1,0 @@
-{
-  "trackId": "lfm2.5-2.6b-gguf-r9700-v1",
-  "speculative": {
-    "specType": "ngram-cache"
-  }
-}

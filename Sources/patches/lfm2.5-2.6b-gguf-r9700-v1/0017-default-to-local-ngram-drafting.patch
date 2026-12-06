@@ -1,0 +1,19 @@
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index a3b2a8b..266ce92 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -106,6 +106,14 @@ int llama_server(int argc, char ** argv) {
+         return 1;
+     }
+ 
++    // This track serves a pinned local model. Explicit spec-type values,
++    // including "none", are appended by the parser and remain in effect.
++    if (!params.model.path.empty() && !params.speculative.has_dft() &&
++            params.speculative.types.size() == 1 &&
++            params.speculative.types.front() == COMMON_SPECULATIVE_TYPE_NONE) {
++        params.speculative.types.front() = COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
++    }
++
+     llama_backend_init();
+     llama_numa_init(params.numa);
+ 
