@@ -1,0 +1,8 @@
+{
+  "trackId": "deepseek-v4-flash-gguf-gb10cuda-v1",
+  "speculative": {
+    "specType": "draft-dspark",
+    "draftMin": 1,
+    "draftMax": 3
+  }
+}
