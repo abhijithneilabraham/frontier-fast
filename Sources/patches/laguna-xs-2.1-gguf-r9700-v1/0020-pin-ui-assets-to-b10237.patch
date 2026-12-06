@@ -1,0 +1,17 @@
+diff --git a/tools/ui/CMakeLists.txt b/tools/ui/CMakeLists.txt
+index 208b46a..196f2c5 100644
+--- a/tools/ui/CMakeLists.txt
++++ b/tools/ui/CMakeLists.txt
+@@ -23,10 +23,9 @@ if(DEFINED ENV{HF_WEBUI_VERSION})
+     message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
+ elseif(DEFINED ENV{HF_UI_VERSION})
+     set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
+-elseif(DEFINED LLAMA_BUILD_NUMBER)
+-    set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
+ else()
+-    set(HF_UI_VERSION "")
++    # This track pins b10237. A shallow checkout's commit count is unrelated to that release.
++    set(HF_UI_VERSION "b10237")
+ endif()
+
+ if(NOT "${HF_UI_VERSION}" STREQUAL "" AND NOT HF_UI_VERSION MATCHES "^[A-Za-z0-9._-]+$")
