@@ -1,0 +1,8 @@
+{
+  "trackId": "qwen3.6-35b-a3b-gguf-gb10cuda-v1",
+  "speculative": {
+    "specType": "draft-dflash",
+    "draftMin": 1,
+    "draftMax": 3
+  }
+}
