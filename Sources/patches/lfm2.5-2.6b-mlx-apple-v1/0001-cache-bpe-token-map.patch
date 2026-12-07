@@ -1,0 +1,22 @@
+diff --git a/mlx_lm/tokenizer_utils.py b/mlx_lm/tokenizer_utils.py
+--- a/mlx_lm/tokenizer_utils.py
++++ b/mlx_lm/tokenizer_utils.py
+@@ -167,6 +167,14 @@
+ 
+-        # Extract the tokens in a list from id to text
+-        self.tokenmap = [None] * len(tokenizer.vocab)
+-        for value, tokenid in tokenizer.vocab.items():
+-            self.tokenmap[tokenid] = value
++        # The serving tokenizer keeps a fixed vocabulary across requests.
++        tokenmap = getattr(tokenizer, "_bpe_streaming_tokenmap", None)
++        if tokenmap is None:
++            vocab = tokenizer.vocab
++            tokenmap = [None] * len(vocab)
++            for value, tokenid in vocab.items():
++                tokenmap[tokenid] = value
++            try:
++                tokenizer._bpe_streaming_tokenmap = tokenmap
++            except AttributeError:
++                pass
++        self.tokenmap = tokenmap
+ 

@@ -1,14 +1,5 @@
-# lfm2.5-2.6b-mlx-apple-v1 — patch series
+# LFM2.5 MLX patch series
 
-| Patch | Intent |
-| --- | --- |
-| `0001-rn256-qk-sc-greedy.patch` | SC elementwise + q/k RMSNorm+RoPE + residual+RMSNorm(256-thread) + greedy skip |
+Patch 0001 reuses the byte-level BPE lookup table across requests with the same tokenizer. Each request still gets a new detokenizer. The model weights, generation settings, and MLX kernels use the stock configuration.
 
-Kernels (ppl exact 61.069):
-1. ShortConv elementwise (verified 1.003642): one dispatch, L=1 decode, 22 layers
-2. q/k RMSNorm+RoPE (verified 1.006225): one dispatch, L=1 decode, 8 attention layers
-3. residual add + RMSNorm (256-thread / 8-simdgroup geometry): one dispatch replaces
-   h=x+r + ffn_norm(h) for L=1 decode, all 30 layers. 256-thread threadgroups pack
-   onto M4's 10 GPU cores; the previous 512-thread (16-simdgroup) version scored
-   below the frontier on M4 despite winning locally on M1 Ultra (64 cores).
-4. Greedy logsumexp skip (verified 1.003831)
+This reproduces the tokenizer hunk from [the public request-overhead patch](https://github.com/metaspartan/frontier-fast/commit/8d0698a82a6c8aa4316cdfec5975cab150db2752).
