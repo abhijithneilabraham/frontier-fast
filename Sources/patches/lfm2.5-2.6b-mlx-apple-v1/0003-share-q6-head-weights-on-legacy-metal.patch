@@ -1,0 +1,139 @@
+diff --git a/mlx_lm/models/lfm2.py b/mlx_lm/models/lfm2.py
+--- a/mlx_lm/models/lfm2.py
++++ b/mlx_lm/models/lfm2.py
+@@ -1,5 +1,7 @@
+ # Copyright © 2025 Apple Inc.
++import os
+ from dataclasses import dataclass
++from functools import lru_cache
+ from typing import Any, List, Optional
+ 
+ import mlx.core as mx
+@@ -13,6 +15,87 @@
+     scaled_dot_product_attention,
+ )
+ from .cache import KVCache, SpecConvCache
++
++
++# The packed 6-bit dot uses the scale/bias and lane reduction order of
++# MLX's affine qmv_fast in mlx/backend/metal/kernels/quantized.h (MIT).
++# The packed weight bytes are shared across the verification rows.
++_EXACT_VERIFY_HEAD = mx.fast.metal_kernel(
++    name="lfm2_exact_verify_head",
++    input_names=["values", "weights", "scales", "biases"],
++    output_names=["logits"],
++    source=r"""
++    const uint lane = thread_index_in_simdgroup;
++    const uint simd = simdgroup_index_in_threadgroup;
++    const uint vsize = weights_shape[0];
++    const uint first_row = (threadgroup_position_in_grid.x * NSIMD + simd) * TILE;
++    const uint packed_stride = DEPTH * 3 / 4;
++    const uint affine_stride = DEPTH / 64;
++    const device uchar* packed = reinterpret_cast<const device uchar*>(weights);
++    float result[BATCH][TILE] = {};
++
++    for (uint base = 0; base < DEPTH; base += 256) {
++        const uint k = base + lane * 8;
++        float x[BATCH][8];
++        float xsum[BATCH] = {};
++        for (uint m = 0; m < BATCH; ++m) {
++            const device T* input = values + m * DEPTH + k;
++            for (uint p = 0; p < 8; p += 4) {
++                xsum[m] += input[p] + input[p+1] + input[p+2] + input[p+3];
++                x[m][p] = float(input[p]);
++                x[m][p+1] = float(input[p+1]) / 64.0f;
++                x[m][p+2] = float(input[p+2]) / 16.0f;
++                x[m][p+3] = float(input[p+3]) / 4.0f;
++            }
++        }
++        for (uint j = 0; j < TILE; ++j) {
++            const uint row = first_row + j;
++            if (row >= vsize) {
++                break;
++            }
++            const device uchar* w = packed + row * packed_stride + k * 3 / 4;
++            const uint affine = row * affine_stride + k / 64;
++            const float scale = float(scales[affine]);
++            const float bias = float(biases[affine]);
++            const uchar w0 = w[0], w1 = w[1], w2 = w[2];
++            const uchar w3 = w[3], w4 = w[4], w5 = w[5];
++            for (uint m = 0; m < BATCH; ++m) {
++                float acc = 0.0f;
++                acc += (w0 & 0x3f) * x[m][0];
++                acc += (w0 & 0xc0) * x[m][1];
++                acc += (w1 & 0x0f) * (x[m][1] * 256.0f);
++                acc += (w1 & 0xf0) * x[m][2];
++                acc += (w2 & 0x03) * (x[m][2] * 256.0f);
++                acc += (w2 & 0xfc) * x[m][3];
++                acc += (w3 & 0x3f) * x[m][4];
++                acc += (w3 & 0xc0) * x[m][5];
++                acc += (w4 & 0x0f) * (x[m][5] * 256.0f);
++                acc += (w4 & 0xf0) * x[m][6];
++                acc += (w5 & 0x03) * (x[m][6] * 256.0f);
++                acc += (w5 & 0xfc) * x[m][7];
++                result[m][j] += scale * acc + xsum[m] * bias;
++            }
++        }
++    }
++
++    for (uint m = 0; m < BATCH; ++m) {
++        for (uint j = 0; j < TILE; ++j) {
++            const float sum = simd_sum(result[m][j]);
++            if (lane == 0 && first_row + j < vsize) {
++                logits[m * vsize + first_row + j] = T(sum);
++            }
++        }
++    }
++    """,
++)
++
++
++@lru_cache(maxsize=1)
++def _legacy_verify_gpu():
++    # MLX already shares affine weights across rows in qmv_wide on newer
++    # Apple GPUs. Use the custom path only where MLX uses separate qmv rows.
++    architecture = mx.device_info(mx.gpu).get("architecture", "")
++    return architecture.startswith(("applegpu_g13", "applegpu_g14"))
+ 
+ 
+ @dataclass
+@@ -298,7 +381,38 @@
+         return self.model.embed_tokens.as_linear(out)
+ 
+     def exact_verify_logits(self, tokens, cache):
+-        return self(tokens, cache=cache)
++        hidden = self.model(tokens, cache)
++        embed = self.model.embed_tokens
++        width = hidden.shape[1]
++        if (
++            hidden.shape[0] != 1
++            or width not in (2, 3, 4)
++            or hidden.shape[-1] != 2048
++            or not isinstance(embed, nn.QuantizedEmbedding)
++            or (embed.group_size, embed.bits, embed.mode) != (64, 6, "affine")
++            or hidden.dtype != embed.scales.dtype
++            or mx.default_device() != mx.gpu
++            or not _legacy_verify_gpu()
++            or os.environ.get("MLX_SHARED_VERIFY_HEAD", "1") == "0"
++        ):
++            return embed.as_linear(hidden)
++
++        vocab = embed.weight.shape[0]
++        tile, groups_per_threadgroup = (8, 2) if width == 2 else (4, 4)
++        threads = 32 * groups_per_threadgroup
++        rows_per_threadgroup = tile * groups_per_threadgroup
++        groups = (vocab + rows_per_threadgroup - 1) // rows_per_threadgroup
++        return _EXACT_VERIFY_HEAD(
++            inputs=[hidden[0], embed.weight, embed.scales, embed.biases],
++            template=[
++                ("T", hidden.dtype), ("BATCH", width), ("DEPTH", hidden.shape[-1]),
++                ("TILE", tile), ("NSIMD", groups_per_threadgroup),
++            ],
++            grid=(threads * groups, 1, 1),
++            threadgroup=(threads, 1, 1),
++            output_shapes=[(1, width, vocab)],
++            output_dtypes=[hidden.dtype],
++        )[0]
+ 
+     def sanitize(self, weights):
+         sanitized_weights = {}

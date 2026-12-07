@@ -1,0 +1,235 @@
+diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -728,6 +728,37 @@
+         return sum(c.nbytes for c in self.cache if c is not None)
+ 
+ 
++class SpecConvCache(ArraysCache):
++    """ArraysCache for ShortConv layers with speculative partial-commit.
++
++    A verify step processes [certain, draft_1..draft_k] in one batched pass.
++    The conv state after accepting a of the k drafts is a pure slice of the
++    concatenated [prev_state || Bx] sequence the layer already computes
++    (columns a+1 : a+3 for a kernel-3 conv), so committing a partial prefix
++    needs no snapshot, no recompute and no rollback: the layer stashes the
++    concatenated Bx during spec steps and commit_spec(a) re-points the state
++    without replaying the accepted prefix.
++    """
++
++    spec_mode = False
++    _spec_bx = None
++    _spec_t = 0
++
++    def __init__(self):
++        super().__init__(size=1)
++
++    def stash_spec(self, bx_cat, t):
++        self._spec_bx = bx_cat
++        self._spec_t = t
++
++    def commit_spec(self, a):
++        if self._spec_bx is None:
++            return
++        n_keep = self._spec_bx.shape[1] - self._spec_t
++        self[0] = self._spec_bx[:, a + 1 : a + 1 + n_keep, :]
++        self._spec_bx = None
++
++
+ class ChunkedKVCache(_BaseCache):
+     step = 256
+ 
+diff --git a/mlx_lm/models/lfm2.py b/mlx_lm/models/lfm2.py
+--- a/mlx_lm/models/lfm2.py
++++ b/mlx_lm/models/lfm2.py
+@@ -12,7 +12,7 @@
+     create_ssm_mask,
+     scaled_dot_product_attention,
+ )
+-from .cache import ArraysCache, KVCache
++from .cache import KVCache, SpecConvCache
+ 
+ 
+ @dataclass
+@@ -154,6 +154,8 @@
+             Bx = mx.concatenate([state, Bx], axis=1)
+             n_keep = self.L_cache - 1
+             t = x.shape[1]
++            if getattr(cache, "spec_mode", False):
++                cache.stash_spec(Bx, t)
+             if cache.lengths is not None:
+                 ends = mx.clip(cache.lengths, 0, t)
+                 positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+@@ -295,6 +297,9 @@
+         out = self.model(inputs, cache, input_embeddings)
+         return self.model.embed_tokens.as_linear(out)
+ 
++    def exact_verify_logits(self, tokens, cache):
++        return self(tokens, cache=cache)
++
+     def sanitize(self, weights):
+         sanitized_weights = {}
+         for name, param in weights.items():
+@@ -311,6 +316,6 @@
+ 
+     def make_cache(self):
+         return [
+-            KVCache() if l.is_attention_layer else ArraysCache(size=1)
++            KVCache() if l.is_attention_layer else SpecConvCache()
+             for l in self.layers
+         ]
+diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -5,6 +5,7 @@
+ import copy
+ import functools
+ import json
++import os
+ import sys
+ import time
+ from collections import deque
+@@ -302,6 +303,40 @@
+     for e, c in enumerate(prompt_cache):
+         if hasattr(c, "to_quantized") and c.offset >= quantized_kv_start:
+             prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
++
++
++# Prompt-lookup n-gram proposer for speculative greedy decoding: remember the
++# token that followed each recent n-gram (longest n wins, most recent
++# occurrence wins) over prompt + generated context.
++_NGRAM_NS = (12, 10, 8, 6, 4, 3, 2)
++
++
++def _ngram_build(ctx):
++    tables = {n: {} for n in _NGRAM_NS}
++    for i in range(1, len(ctx)):
++        t = ctx[i]
++        for n in _NGRAM_NS:
++            if i >= n:
++                tables[n][tuple(ctx[i - n : i])] = t
++    return tables
++
++
++def _ngram_observe(tables, ctx):
++    length = len(ctx)
++    t = ctx[-1]
++    for n in _NGRAM_NS:
++        if length > n:
++            tables[n][tuple(ctx[length - 1 - n : length - 1])] = t
++
++
++def _ngram_propose(tables, ctx):
++    length = len(ctx)
++    for n in _NGRAM_NS:
++        if length >= n:
++            t = tables[n].get(tuple(ctx[length - n :]))
++            if t is not None:
++                return t
++    return None
+ 
+ 
+ def generate_step(
+@@ -367,6 +402,10 @@
+ 
+     tokens = None
+ 
++    # Caller-owned prompt caches retain the existing single-token path.
++    owns_cache = prompt_cache is None
++    plain_greedy = sampler is None and not logits_processors
++
+     # Create the KV cache for generation
+     if prompt_cache is None:
+         prompt_cache = cache.make_prompt_cache(
+@@ -420,6 +459,8 @@
+             logprobs = logits - mx.logsumexp(logits, keepdims=True)
+             sampled = sampler(logprobs)
+             return sampled, logprobs.squeeze(0)
++
++    original_prompt = prompt
+ 
+     with mx.stream(generation_stream):
+         total_prompt_tokens = (
+@@ -451,6 +492,82 @@
+             mx.clear_cache()
+ 
+         y, logprobs = _step(input_tokens=prompt, input_embeddings=input_embeddings)
++
++    verify = getattr(model, "exact_verify_logits", None)
++    if (
++        owns_cache
++        and plain_greedy
++        and verify is not None
++        and input_embeddings is None
++        and kv_bits is None
++        and max_tokens != 0
++        and os.environ.get("MLX_NGRAM_SPEC", "1") != "0"
++        and all(hasattr(c, "commit_spec") or type(c) is KVCache for c in prompt_cache)
++    ):
++        spec_caches = [c for c in prompt_cache if hasattr(c, "commit_spec")]
++        kv_caches = [c for c in prompt_cache if type(c) is KVCache]
++        for c in spec_caches:
++            c.spec_mode = True
++        try:
++            current = int(y.item())
++            prompt_progress_callback(total_prompt_tokens, total_prompt_tokens)
++            context = original_prompt.tolist()
++            tables = None
++            emitted = 0
++            next_trim = 256
++            while max_tokens < 0 or emitted < max_tokens:
++                yield current, logprobs
++                emitted += 1
++                if emitted == max_tokens:
++                    break
++                if emitted >= next_trim:
++                    mx.clear_cache()
++                    next_trim += 256
++                context.append(current)
++                if tables is None:
++                    tables = _ngram_build(context)
++                else:
++                    _ngram_observe(tables, context)
++                chain = []
++                limit = 3 if max_tokens < 0 else min(3, max_tokens - emitted)
++                while len(chain) < limit:
++                    next_token = _ngram_propose(tables, context)
++                    if next_token is None:
++                        break
++                    chain.append(next_token)
++                    context.append(next_token)
++                if not chain:
++                    y, logprobs = _step(mx.array([current]))
++                    current = int(y.item())
++                    continue
++
++                del context[-len(chain):]
++                with mx.stream(generation_stream):
++                    logits = verify(mx.array([[current, *chain]]), prompt_cache)[0]
++                    probabilities = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
++                    choices = mx.argmax(probabilities, axis=-1)
++                ids = choices.tolist()
++                accepted = 0
++                while accepted < len(chain) and ids[accepted] == chain[accepted]:
++                    accepted += 1
++                with mx.stream(generation_stream):
++                    for c in spec_caches:
++                        c.commit_spec(accepted)
++                    for c in kv_caches:
++                        c.trim(len(chain) - accepted)
++                for i in range(accepted):
++                    yield chain[i], probabilities[i]
++                    emitted += 1
++                    context.append(chain[i])
++                    _ngram_observe(tables, context)
++                if emitted == max_tokens:
++                    break
++                current = ids[accepted]
++                logprobs = probabilities[accepted]
++        finally:
++            for c in spec_caches:
++                c.spec_mode = False
++        return
+ 
+     mx.async_eval(y, logprobs)
+     n = 0
