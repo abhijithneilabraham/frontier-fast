@@ -1,0 +1,41 @@
+diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -513,6 +513,7 @@
+             prompt_progress_callback(total_prompt_tokens, total_prompt_tokens)
+             context = original_prompt.tolist()
+             tables = None
++            full_matches = 0
+             emitted = 0
+             next_trim = 256
+             while max_tokens < 0 or emitted < max_tokens:
+@@ -529,7 +530,12 @@
+                 else:
+                     _ngram_observe(tables, context)
+                 chain = []
+-                limit = 3 if max_tokens < 0 else min(3, max_tokens - emitted)
++                cap = 3
++                # Widen only after the model accepted two complete chains and the
++                # current suffix has an observed continuation in this request.
++                if full_matches >= 2 and tuple(context[-12:]) in tables[12]:
++                    cap = 15
++                limit = cap if max_tokens < 0 else min(cap, max_tokens - emitted)
+                 while len(chain) < limit:
+                     next_token = _ngram_propose(tables, context)
+                     if next_token is None:
+@@ -537,6 +543,7 @@
+                     chain.append(next_token)
+                     context.append(next_token)
+                 if not chain:
++                    full_matches = 0
+                     y, logprobs = _step(mx.array([current]))
+                     current = int(y.item())
+                     continue
+@@ -550,6 +557,7 @@
+                 accepted = 0
+                 while accepted < len(chain) and ids[accepted] == chain[accepted]:
+                     accepted += 1
++                full_matches = full_matches + 1 if accepted == len(chain) and accepted >= 3 else 0
+                 with mx.stream(generation_stream):
+                     for c in spec_caches:
+                         c.commit_spec(accepted)
