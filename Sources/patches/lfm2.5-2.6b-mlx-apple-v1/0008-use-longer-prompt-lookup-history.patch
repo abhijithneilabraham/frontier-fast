@@ -1,0 +1,12 @@
+diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -309,7 +309,7 @@
+ # Prompt-lookup n-gram proposer for speculative greedy decoding: remember the
+ # token that followed each recent n-gram (longest n wins, most recent
+ # occurrence wins) over prompt + generated context.
+-_NGRAM_NS = (4, 3, 2)
++_NGRAM_NS = (12, 10, 8, 6, 4, 3, 2)
+ 
+ 
+ def _ngram_build(ctx):

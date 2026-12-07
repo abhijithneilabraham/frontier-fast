@@ -1,0 +1,201 @@
+diff --git a/mlx_lm/models/lfm2.py b/mlx_lm/models/lfm2.py
+--- a/mlx_lm/models/lfm2.py
++++ b/mlx_lm/models/lfm2.py
+@@ -407,6 +407,54 @@
+ 
+ 
+ 
++# Reduce the projected candidates directly. Ties take the lowest vocabulary
++# index, matching argmax over the ascending dense vocabulary.
++_PACKED_GREEDY = mx.fast.metal_kernel(
++    name="lfm2_flash_embed_greedy",
++    input_names=["logits", "clusters", "token_map"],
++    output_names=["result"],
++    source=r"""
++        uint row = thread_position_in_grid.y;
++        uint lane = thread_position_in_threadgroup.x;
++        uint width = logits_shape[1];
++        uint probes = clusters_shape[1];
++        uint cluster_size = token_map_shape[1];
++        float best = -INFINITY;
++        uint id = 0xffffffff;
++        for (uint i = lane; i < width; i += THREADS) {
++            float score = float(logits[row * width + i]);
++            if (score >= best) {
++                uint cluster = uint(clusters[row * probes + i / cluster_size]);
++                uint token = uint(token_map[cluster * cluster_size + i % cluster_size]);
++                if (score > best || token < id) {
++                    best = score;
++                    id = token;
++                }
++            }
++        }
++
++        float group_best = simd_max(best);
++        uint group_id = simd_min(best == group_best ? id : 0xffffffff);
++        threadgroup float scores[THREADS / 32];
++        threadgroup uint ids[THREADS / 32];
++        if ((lane & 31) == 0) {
++            scores[lane / 32] = group_best;
++            ids[lane / 32] = group_id;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (lane < 32) {
++            float score = lane < THREADS / 32 ? scores[lane] : -INFINITY;
++            uint token = lane < THREADS / 32 ? ids[lane] : 0xffffffff;
++            float final_best = simd_max(score);
++            uint final_id = simd_min(score == final_best ? token : 0xffffffff);
++            if (lane == 0) {
++                result[row] = final_best == -INFINITY ? 0 : final_id;
++            }
++        }
++    """,
++)
++
++
+ class _FlashEmbedHead:
+     """Probed output projection over the tied quantized embedding.
+ 
+@@ -568,7 +616,7 @@
+             self.head_w, self.head_s, self.head_b,
+         )
+ 
+-    def __call__(self, h, embed):
++    def _project(self, h, packed=False):
+         # Batched over the (possibly speculative) positions: the quantized
+         # centroid matrix is read once for all L rows instead of per position.
+         L = h.shape[1]
+@@ -580,8 +628,6 @@
+         top = mx.argpartition(scores, kth=-self.n_probes, axis=-1)[
+             ..., -self.n_probes :
+         ]  # (L, P)
+-        cs_ = self.token_map.shape[1]
+-        oids = self.token_map[top]  # (L, P, cs)
+         logits = mx.gather_qmm(
+             hv.reshape(L, 1, 1, 1, -1),
+             self.head_w,
+@@ -592,7 +638,10 @@
+             group_size=self.group_size,
+             bits=self.bits,
+         ).reshape(L, -1)  # (L, P*cs)
+-        oids = oids.reshape(L, -1)
++        if packed:
++            return top, logits
++
++        oids = self.token_map[top].reshape(L, -1)
+         if self._force_rows is not None:
+             fw, fs, fb = self._force_rows
+             force_logits = mx.quantized_matmul(
+@@ -609,9 +658,31 @@
+                 axis=-1,
+             )
+             logits = mx.concatenate([logits, force_logits], axis=-1)
++        return oids, logits
++
++    def __call__(self, h):
++        oids, logits = self._project(h)
++        L = h.shape[1]
+         full = mx.full((L, self.vocab_size), float("-inf"), dtype=logits.dtype)
+         full[mx.arange(L)[:, None], oids] = logits
+         return full[None]
++
++    def greedy(self, h):
++        # The dense scatter determines overwrite order for duplicated forced
++        # IDs, so preserve that path when a caller configures forced rows.
++        if self._force_rows is not None:
++            return mx.argmax(self(h), axis=-1)
++        clusters, logits = self._project(h, packed=True)
++        threads = 128
++        tokens = _PACKED_GREEDY(
++            inputs=[logits, clusters, self.token_map],
++            template=[("THREADS", threads)],
++            grid=(threads, h.shape[1], 1),
++            threadgroup=(threads, 1, 1),
++            output_shapes=[(1, h.shape[1])],
++            output_dtypes=[mx.uint32],
++        )[0]
++        return tokens
+ 
+ class Model(nn.Module):
+     def __init__(self, args: ModelArgs):
+@@ -627,6 +698,19 @@
+         input_embeddings: Optional[mx.array] = None,
+     ):
+         out = self.model(inputs, cache, input_embeddings)
++        flash = self._available_flash_head(out)
++        if flash is not None:
++            return flash(out)
++        return self.model.embed_tokens.as_linear(out)
++
++    def greedy_tokens(self, inputs, cache):
++        out = self.model(inputs, cache)
++        flash = self._available_flash_head(out)
++        if flash is not None:
++            return flash.greedy(out)
++        return mx.argmax(self.model.embed_tokens.as_linear(out), axis=-1)
++
++    def _available_flash_head(self, out):
+         small = out.shape[1] == 1 or (
+             getattr(self, "_spec_flash", False) and out.shape[1] <= 8
+         )
+@@ -639,8 +723,8 @@
+             if self._flash_embed is None:
+                 self._flash_embed = self._build_flash_embed()
+             if self._flash_embed is not False:
+-                return self._flash_embed(out, self.model.embed_tokens)
+-        return self.model.embed_tokens.as_linear(out)
++                return self._flash_embed
++        return None
+ 
+     _flash_embed = None
+ 
+diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -5,6 +5,7 @@
+ import copy
+ import functools
+ import json
++import os
+ import sys
+ import time
+ from collections import deque
+@@ -425,6 +426,12 @@
+         _greedy_argmax = False
+         sampler = sampler or (lambda x: mx.argmax(x, axis=-1))
+ 
++    packed_greedy = (
++        getattr(model, "greedy_tokens", None)
++        if _greedy_argmax and os.environ.get("MLX_PACKED_GREEDY", "1") != "0"
++        else None
++    )
++
+     def _model_call(input_tokens: mx.array, input_embeddings: Optional[mx.array]):
+         if input_embeddings is not None:
+             return model(
+@@ -437,6 +444,10 @@
+         nonlocal tokens
+ 
+         with mx.stream(generation_stream):
++            if packed_greedy is not None and input_embeddings is None:
++                sampled = packed_greedy(input_tokens[None], prompt_cache)[:, -1]
++                quantize_cache_fn(prompt_cache)
++                return sampled, sampled.squeeze(0)
+             logits = _model_call(
+                 input_tokens=input_tokens[None],
+                 input_embeddings=(
+@@ -562,8 +573,12 @@
+                     continue
+                 k = len(chain)
+                 with mx.stream(generation_stream):
+-                    logits = model(mx.array([[cur, *chain]]), cache=prompt_cache)
+-                    ts = mx.argmax(logits, axis=-1)
++                    verify_tokens = mx.array([[cur, *chain]])
++                    if packed_greedy is not None:
++                        ts = packed_greedy(verify_tokens, prompt_cache)
++                    else:
++                        logits = model(verify_tokens, cache=prompt_cache)
++                        ts = mx.argmax(logits, axis=-1)
+                 mx.async_eval(ts)
+                 tvals = [int(t) for t in ts[0].tolist()]
+                 a = 0

@@ -1,14 +1,52 @@
 # lfm2.5-2.6b-mlx-apple-v1 — patch series
 
+## Series
+
 | Patch | Intent |
 | --- | --- |
-| `0001-rn256-qk-sc-greedy.patch` | SC elementwise + q/k RMSNorm+RoPE + residual+RMSNorm(256-thread) + greedy skip |
+| `0001-sc-fused-qk-norm-rope-greedy.patch` | Fused ShortConv elementwise + fused attention q/k RMSNorm+RoPE Metal kernels + greedy logsumexp skip |
+| `0002-request-overhead.patch` | Cache streaming-detokenizer construction (125k tokenmap rebuilt from a fresh `tokenizer.vocab` dict every `stream_generate` call). **Verified: +1.564% frontier** (ttft 0.823 → 0.781 s) |
+| `0003-flash-embed-head.patch` | FlashEmbed head: probed output projection over the tied 6-bit embedding, clustering built deterministically at load (20-iter spherical k-means, 4000 padded 40-token clusters, scaled centroids). L=1 decode reads centroids (16 MB) + 512 probed clusters instead of the full 212 MB embedding. Prefill and ppl use the exact head (ppl bit-identical 61.151709966257926). M4 Pro: decode 1.087-1.095x, teacher-forced argmax deviation 5/640 (0.8%, disclosed), ttft/prefill neutral-positive. `MLX_FLASH_EMBED=0` disables; `MLX_FLASH_EMBED_PROBES` tunes |
+| `0004-ngram-speculation.patch` | Draftless n-gram speculation (k<=3 chains) with exact greedy verification. Reopens the documented dead end with the cost structure that killed it removed: dense weight reads amortize across the verify batch (isolated L=2 = 1.20x, ~1.13x with the probed head), FlashEmbed applies per position at verify L<=4 (the prior attempt paid the exact 212 MB head per verify), and ShortConv states partial-commit by re-slicing the layer's own [state ‖ Bx] concat (no snapshots, no rollback - the first verify token is always accepted; attention KVCache trims). M4 Pro official harness, 3 interleaved whole-process rounds: decode 1.275/1.275/1.274, prefill/ttft neutral-positive, ppl bit-identical 61.151709966257926. `MLX_NGRAM_SPEC=0` disables, `MLX_NGRAM_SPEC_K` caps chains |
+| `0005-batched-flash-verify.patch` | Batch the FlashEmbed head over speculative verify positions: one 4-bit-quantized centroid matmul for all L rows (the per-position path re-read the 16 MB bf16 centroids L times per verify step, ~48 MB wasted at k=3) plus one batched probed gather and one vectorized scatter. Teacher-forced deviation unchanged (5/640 at 512 probes); ppl bit-identical. M4 Pro interleaved A/B vs the verified series: decode 1.021/1.017/1.029 (median +2.1%) |
 
-Kernels (ppl exact 61.069):
-1. ShortConv elementwise (verified 1.003642): one dispatch, L=1 decode, 22 layers
-2. q/k RMSNorm+RoPE (verified 1.006225): one dispatch, L=1 decode, 8 attention layers
-3. residual add + RMSNorm (256-thread / 8-simdgroup geometry): one dispatch replaces
-   h=x+r + ffn_norm(h) for L=1 decode, all 30 layers. 256-thread threadgroups pack
-   onto M4's 10 GPU cores; the previous 512-thread (16-simdgroup) version scored
-   below the frontier on M4 despite winning locally on M1 Ultra (64 cores).
-4. Greedy logsumexp skip (verified 1.003831)
+## What's in it
+
+1. **ShortConv elementwise Metal kernel** (verified 1.003642): one dispatch replaces
+   split + mul + concat + conv1d + mul for L=1 decode (22 of 30 layers).
+2. **Fused q/k RMSNorm + RoPE Metal kernel** (bit-exact, verified 0.0 diff at
+   offsets 0–16000): one dispatch replaces q_layernorm + k_layernorm + transpose +
+   2× rope for L=1 decode (8 attention layers). Mirrors MLX's rms_single_row
+   (N_READS=4, simd_sum, precise::rsqrt, bf16 rounding order) and rope_impl
+   (metal::fast::cos, base=1e7, pairing (j, j+32)).
+3. **Greedy logsumexp skip** (verified): argmax(logits) without the 128k
+   logsumexp; token-sized second value for async_eval.
+
+## Local marginal effect of the QK fusion (vs verified SC+greedy)
+
+decode **×1.025**, prefill ×0.996, ttft ×0.988 → projected score ~1.017.
+
+Accuracy gate: perplexity ≤ 0.5% — exact match (61.069 both).
+
+## Measured dead ends (do not resubmit without new evidence)
+
+- Dense bf16/fp16 prefill GEMMs (dequantize-once, 1.26x GEMM rate): 4-bit
+  dequant rounding is a real numerics change — ppl delta 0.716% bf16 against
+  the 0.5% gate; fp16 shows saturation pathology. The lever works only for
+  ternary models, whose dequant is exact in bf16 (see maple-preview notes).
+- Adaptive speculation depth (online acceptance x cost controller): REJECTED
+  1.430 vs 1.469 - initialized at k=2 and could not converge inside 128-token
+  runs (counters reset per stream_generate; ~2 explores per run), so it ran
+  the mini's optimum on the runner's k=3-optimal box. The mini k-sweep shows
+  acceptance falloff dominates both boxes beyond k=3, so a converged
+  controller's ceiling is the per-box best fixed k - which the frontier
+  already uses. Chain-depth tuning is closed unless the corpus or window
+  changes.
+
+## Packed greedy verification
+
+- Use a smaller working set while building the FlashEmbed index. Evaluate each similarity tile before constructing the next tile. Compute each spill similarity column once per destination.
+- Select the winning token directly from the projected clusters. Resolve ties by the lowest token ID. The full-logit path remains available to model callers and configurations with forced token rows.
+- Check longer token histories first while retaining the previous short-history fallback and three-token draft limit.
+
+On an M1, the packed reduction took 25 µs for four verification positions in the isolated test. The dense scatter and argmax took 213 µs. The packed reduction and longer history produced identical token IDs to the starting series on four generation prompts. Public-fixture perplexity matched stock.

@@ -1,0 +1,58 @@
+diff --git a/mlx_lm/models/lfm2.py b/mlx_lm/models/lfm2.py
+--- a/mlx_lm/models/lfm2.py
++++ b/mlx_lm/models/lfm2.py
+@@ -447,6 +447,7 @@
+         norms = mx.maximum(mx.linalg.norm(W, axis=-1), 1e-8)
+         dirs = (W / norms[:, None]).astype(mx.bfloat16)
+         mx.eval(dirs, norms)
++        del W
+ 
+         # Deterministic spherical k-means: strided seeds, fixed iterations.
+         cents = mx.contiguous(dirs[:: V // C][:C]).astype(mx.float32)
+@@ -454,9 +455,12 @@
+         for _ in range(self.KMEANS_ITERS):
+             sims_parts = []
+             for s in range(0, V, 16384):
+-                sims_parts.append(
+-                    mx.argmax(dirs[s : s + 16384].astype(mx.float32) @ cents.T, axis=-1)
++                part = mx.argmax(
++                    dirs[s : s + 16384].astype(mx.float32) @ cents.T, axis=-1
+                 )
++                # Release the dense similarity matrix before the next tile.
++                mx.eval(part)
++                sims_parts.append(part)
+             assign = mx.concatenate(sims_parts)
+             acc = mx.zeros((C, D_), dtype=mx.float32)
+             acc = acc.at[assign].add(dirs.astype(mx.float32))
+@@ -503,16 +507,24 @@
+             dirs_sp = np.array(
+                 mx.take(dirs, mx.array(spill_arr), axis=0).astype(mx.float32)
+             )
+-            deficits = [c for c in range(C) for _ in range(cs - len(members[c]))]
+-            sim_sp = dirs_sp @ cents_np[deficits].T if deficits else None
++            deficit_counts = np.array([cs - len(m) for m in members])
++            targets = np.flatnonzero(deficit_counts)
+             used = np.zeros(len(spill_arr), dtype=bool)
+-            for j, c in enumerate(deficits):
++            for start in range(0, len(targets), 64):
++                group = targets[start : start + 64]
++                # Each destination's spare slots use the same similarity
++                # column. Compute it once and cap scratch to 64 columns.
++                similarity = dirs_sp @ cents_np[group].T
++                for column, c in enumerate(group):
++                    for _ in range(deficit_counts[c]):
++                        if used.all():
++                            break
++                        candidates = np.flatnonzero(~used)
++                        best = candidates[np.argmax(similarity[candidates, column])]
++                        used[best] = True
++                        members[c].append(int(spill_arr[best]))
+                 if used.all():
+                     break
+-                cand = np.where(~used)[0]
+-                best = cand[np.argmax(sim_sp[cand, j])]
+-                used[best] = True
+-                members[c].append(int(spill_arr[best]))
+         token_map = np.zeros((C, cs), dtype=np.int32)
+         for c in range(C):
+             m = sorted(members[c]) or [0]  # empty cluster: harmless filler row
