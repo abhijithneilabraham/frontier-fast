@@ -1,0 +1,164 @@
+--- a/mlx_lm/models/lfm2.py
++++ b/mlx_lm/models/lfm2.py
+@@ -8,6 +8,7 @@
+ import mlx.nn as nn
+ 
+ from .activations import swiglu
++from .verifier_matrix import project as matrix_gate
+ from .base import (
+     BaseModelArgs,
+     create_attention_mask,
+@@ -304,6 +305,7 @@
+         x: mx.array,
+         mask: Optional[mx.array] = None,
+         cache: Optional[Any] = None,
++        matrix_verify: bool = False,
+     ) -> mx.array:
+ 
+         if self.is_attention_layer:
+@@ -315,7 +317,14 @@
+                 cache=cache,
+             )
+         h = x + r
+-        out = h + self.feed_forward(self.ffn_norm(h))
++        ffn_x = self.ffn_norm(h)
++        mlp = self.feed_forward
++        if matrix_verify:
++            panels = 2 if ffn_x.shape[1] > 8 else 1
++            gate = matrix_gate(mlp.w1, ffn_x, 128, 32, panels)
++            up = matrix_gate(mlp.w3, ffn_x, 128, 32, panels)
++            return h + mlp.w2(swiglu(gate, up))
++        out = h + mlp(ffn_x)
+         return out
+ 
+ 
+@@ -345,6 +354,7 @@
+         inputs: mx.array,
+         cache=None,
+         input_embeddings: Optional[mx.array] = None,
++        matrix_verify: bool = False,
+     ):
+         if input_embeddings is not None:
+             h = input_embeddings
+@@ -359,7 +369,7 @@
+ 
+         for layer, c in zip(self.layers, cache):
+             mask = attn_mask if layer.is_attention_layer else conv_mask
+-            h = layer(h, mask, cache=c)
++            h = layer(h, mask, cache=c, matrix_verify=matrix_verify)
+ 
+         return self.embedding_norm(h)
+ 
+@@ -370,6 +380,7 @@
+         self.args = args
+         self.model_type = args.model_type
+         self.model = Lfm2Model(args)
++        self._matrix_gate_ok = None
+ 
+     def __call__(
+         self,
+@@ -380,8 +391,31 @@
+         out = self.model(inputs, cache, input_embeddings)
+         return self.model.embed_tokens.as_linear(out)
+ 
++    def _matrix_gate_supported(self):
++        if self._matrix_gate_ok is None:
++            self._matrix_gate_ok = self._supports_matrix_gate()
++        return self._matrix_gate_ok
++
++    def _supports_matrix_gate(self):
++        for layer in self.layers:
++            for proj in (layer.feed_forward.w1, layer.feed_forward.w3):
++                if (not isinstance(proj, nn.QuantizedLinear)
++                    or (proj.bits, proj.group_size, proj.mode) != (4, 64, "affine")
++                    or proj.weight.shape != (10752, 256) or proj.scales.dtype != mx.bfloat16
++                    or getattr(proj, "bias", None) is not None):
++                    return False
++        return True
++
+     def exact_verify_logits(self, tokens, cache):
+-        hidden = self.model(tokens, cache)
++        width = tokens.shape[1]
++        matrix_verify = (
++            tokens.shape[0] == 1 and 6 <= width <= 16
++            and os.environ.get("MLX_VERIFY_MATRIX", "1") == "1"
++            and mx.default_device() == mx.gpu
++            and (width >= 10 or _legacy_verify_gpu())
++            and self._matrix_gate_supported()
++        )
++        hidden = self.model(tokens, cache, matrix_verify=matrix_verify)
+         embed = self.model.embed_tokens
+         width = hidden.shape[1]
+         if (
+--- /dev/null
++++ b/mlx_lm/models/verifier_matrix.py
+@@ -0,0 +1,69 @@
++"""Small-row Metal matrix tiles for an affine 4-bit LFM2 projection."""
++import mlx.core as mx
++
++
++_kernel = mx.fast.metal_kernel(
++    name="lfm_verify_matrix_tile",
++    input_names=["x", "weight", "scales", "biases"], output_names=["out"],
++    header="#include <metal_simdgroup_matrix>\n",
++    source=r"""
++    constexpr uint MR = 8 * PANELS;
++    const uint tid = thread_index_in_threadgroup;
++    const uint sg = simdgroup_index_in_threadgroup;
++    const uint n0 = threadgroup_position_in_grid.x * COLS;
++    const uint m0 = threadgroup_position_in_grid.y * MR;
++    threadgroup half a[MR*KT], b[COLS*KT];
++    threadgroup float output[MR*COLS];
++    simdgroup_float8x8 result(0.0f), upper(0.0f);
++    for (uint k0 = 0; k0 < K; k0 += KT) {
++        for (uint i = tid; i < MR*KT; i += COLS*4) {
++            const uint m = m0 + i/KT;
++            a[i] = m < M ? half(x[m*K + k0 + i%KT]) : half(0);
++        }
++        for (uint i = tid; i < COLS*KT/8; i += COLS*4) {
++            const uint n = n0 + i/(KT/8);
++            const uint k = k0 + (i%(KT/8))*8;
++            const uint packed = weight[n*(K/8) + k/8];
++            const uint j = n*(K/64) + k/64;
++            const float s = scales[j], bias = biases[j];
++            for (uint v = 0; v < 8; ++v) {
++                const float w = fma(s, float((packed >> (4*v)) & 15), bias);
++                b[i*8+v] = half(T(w));
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (uint blk = 0; blk < KT; blk += 8) {
++            simdgroup_half8x8 at, bt;
++            simdgroup_load(at, a + blk, KT);
++            simdgroup_load(bt, b + sg*8*KT + blk, KT, ulong2(0), true);
++            simdgroup_multiply_accumulate(result, at, bt, result);
++            if constexpr (PANELS == 2) {
++                simdgroup_load(at, a + 8*KT + blk, KT);
++                simdgroup_multiply_accumulate(upper, at, bt, upper);
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    simdgroup_store(result, output + sg*8, COLS);
++    if constexpr (PANELS == 2) simdgroup_store(upper, output + 8*COLS + sg*8, COLS);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint i = tid; i < MR*COLS; i += COLS*4) {
++        const uint m = m0+i/COLS;
++        if (m < M) out[m*N + n0+i%COLS] = T(output[i]);
++    }
++    """,
++)
++
++
++def project(layer, x, cols, kt=32, panels=1):
++    _, width, depth = x.shape
++    outputs = layer.weight.shape[0]
++    assert x.shape[0] == 1 and depth % kt == 0 and outputs % cols == 0
++    assert (layer.bits, layer.group_size, layer.mode) == (4, 64, "affine")
++    return _kernel(
++        inputs=[x, layer.weight, layer.scales, layer.biases],
++        template=[("T", x.dtype), ("M", width), ("N", outputs), ("K", depth), ("COLS", cols),
++                  ("KT", kt), ("PANELS", panels)],
++        grid=(outputs*4, (width+8*panels-1)//(8*panels), 1), threadgroup=(cols*4, 1, 1),
++        output_shapes=[(1, width, outputs)], output_dtypes=[x.dtype],
++    )[0]
