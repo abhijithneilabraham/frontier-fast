@@ -1,0 +1,52 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -513,6 +513,8 @@
+             prompt_progress_callback(total_prompt_tokens, total_prompt_tokens)
+             context = original_prompt.tolist()
+             tables = None
++            seen = set(context)
++            pipeline_misses = os.environ.get("MLX_PIPELINE_MISSES", "1") == "1"
+             full_matches = 0
+             emitted = 0
+             next_trim = 256
+@@ -524,6 +526,8 @@
+                 if emitted >= next_trim:
+                     mx.clear_cache()
+                     next_trim += 256
++                first_occurrence = current not in seen
++                seen.add(current)
+                 context.append(current)
+                 if tables is None:
+                     tables = _ngram_build(context)
+@@ -545,6 +549,23 @@
+                 if not chain:
+                     full_matches = 0
+                     y, logprobs = _step(mx.array([current]))
++                    # Every lookup key has at least two tokens. A new current
++                    # token cannot start a suffix with a recorded continuation.
++                    # The next round will run a single-row forward for any y.
++                    if (
++                        pipeline_misses and first_occurrence
++                        and (max_tokens < 0 or emitted + 1 < max_tokens)
++                        and emitted + 1 < next_trim
++                    ):
++                        following, following_logprobs = _step(y)
++                        mx.async_eval(following, following_logprobs)
++                        intermediate = int(y.item())
++                        yield intermediate, logprobs
++                        emitted += 1
++                        context.append(intermediate)
++                        seen.add(intermediate)
++                        _ngram_observe(tables, context)
++                        y, logprobs = following, following_logprobs
+                     current = int(y.item())
+                     continue
+ 
+@@ -566,6 +587,7 @@
+                 for i in range(accepted):
+                     yield chain[i], probabilities[i]
+                     emitted += 1
++                    seen.add(chain[i])
+                     context.append(chain[i])
+                     _ngram_observe(tables, context)
+                 if emitted == max_tokens:
