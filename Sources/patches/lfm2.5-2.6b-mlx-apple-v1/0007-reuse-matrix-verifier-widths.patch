@@ -1,0 +1,19 @@
+--- a/mlx_lm/models/verifier_matrix.py
++++ b/mlx_lm/models/verifier_matrix.py
+@@ -8,6 +8,7 @@
+     header="#include <metal_simdgroup_matrix>\n",
+     source=r"""
+     constexpr uint MR = 8 * PANELS;
++    const uint M = x_shape[1];
+     const uint tid = thread_index_in_threadgroup;
+     const uint sg = simdgroup_index_in_threadgroup;
+     const uint n0 = threadgroup_position_in_grid.x * COLS;
+@@ -62,7 +63,7 @@
+     assert (layer.bits, layer.group_size, layer.mode) == (4, 64, "affine")
+     return _kernel(
+         inputs=[x, layer.weight, layer.scales, layer.biases],
+-        template=[("T", x.dtype), ("M", width), ("N", outputs), ("K", depth), ("COLS", cols),
++        template=[("T", x.dtype), ("N", outputs), ("K", depth), ("COLS", cols),
+                   ("KT", kt), ("PANELS", panels)],
+         grid=(outputs*4, (width+8*panels-1)//(8*panels), 1), threadgroup=(cols*4, 1, 1),
+         output_shapes=[(1, width, outputs)], output_dtypes=[x.dtype],
