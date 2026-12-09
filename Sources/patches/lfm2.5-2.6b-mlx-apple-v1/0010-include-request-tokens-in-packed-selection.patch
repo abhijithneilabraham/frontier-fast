@@ -1,0 +1,94 @@
+diff --git a/mlx_lm/models/lfm2.py b/mlx_lm/models/lfm2.py
+--- a/mlx_lm/models/lfm2.py
++++ b/mlx_lm/models/lfm2.py
+@@ -415,7 +415,7 @@
+ # index, matching argmax over the ascending dense vocabulary.
+ _PACKED_GREEDY = mx.fast.metal_kernel(
+     name="lfm2_flash_embed_greedy",
+-    input_names=["logits", "clusters", "token_map"],
++    input_names=["logits", "clusters", "token_map", "source_logits", "source_ids"],
+     output_names=["result"],
+     source=r"""
+         uint row = thread_position_in_grid.y;
+@@ -437,6 +437,17 @@
+             }
+         }
+ 
++        if constexpr (HAS_SOURCE) {
++            uint count = source_logits_shape[1];
++            for (uint i = lane; i < count; i += THREADS) {
++                float score = float(source_logits[row * count + i]);
++                uint token = uint(source_ids[i]);
++                if (score > best || (score == best && token < id)) {
++                    best = score;
++                    id = token;
++                }
++            }
++        }
+         float group_best = simd_max(best);
+         uint group_id = simd_min(best == group_best ? id : 0xffffffff);
+         threadgroup float scores[THREADS / 32];
+@@ -671,16 +682,24 @@
+         full[mx.arange(L)[:, None], oids] = logits
+         return full[None]
+ 
+-    def greedy(self, h):
++    def greedy(self, h, source=None):
+         # The dense scatter determines overwrite order for duplicated forced
+         # IDs, so preserve that path when a caller configures forced rows.
+         if self._force_rows is not None:
+             return mx.argmax(self(h), axis=-1)
+         clusters, logits = self._project(h, packed=True)
++        if source is None:
++            ids, source_logits = clusters, logits
++        else:
++            ids, weights, scales, biases = source
++            source_logits = mx.quantized_matmul(
++                h[0], weights, scales=scales, biases=biases,
++                transpose=True, group_size=self.group_size, bits=self.bits,
++            )
+         threads = 128
+         tokens = _PACKED_GREEDY(
+-            inputs=[logits, clusters, self.token_map],
+-            template=[("THREADS", threads)],
++            inputs=[logits, clusters, self.token_map, source_logits, ids],
++            template=[("THREADS", threads), ("HAS_SOURCE", source is not None)],
+             grid=(threads, h.shape[1], 1),
+             threadgroup=(threads, 1, 1),
+             output_shapes=[(1, h.shape[1])],
+@@ -707,11 +726,18 @@
+             return flash(out)
+         return self.model.embed_tokens.as_linear(out)
+ 
+-    def greedy_tokens(self, inputs, cache):
++    def prepare_greedy_source(self, prompt):
++        embed = self.model.embed_tokens
++        if not isinstance(embed, nn.QuantizedEmbedding) or not prompt.size:
++            return None
++        ids = mx.array(sorted(set(prompt.tolist())), dtype=mx.int32)
++        return ids, embed.weight[ids], embed.scales[ids], embed.biases[ids]
++
++    def greedy_tokens(self, inputs, cache, source=None):
+         out = self.model(inputs, cache)
+         flash = self._available_flash_head(out)
+-        if flash is not None:
+-            return flash.greedy(out)
++        if flash is not None and (source is None or flash._force_rows is None):
++            return flash.greedy(out, source)
+         return mx.argmax(self.model.embed_tokens.as_linear(out), axis=-1)
+ 
+     def _available_flash_head(self, out):
+diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -431,6 +431,10 @@
+         if _greedy_argmax and os.environ.get("MLX_PACKED_GREEDY", "1") != "0"
+         else None
+     )
++
++    prepare_source = getattr(model, "prepare_greedy_source", None)
++    if packed_greedy is not None and prepare_source is not None and input_embeddings is None:
++        packed_greedy = functools.partial(packed_greedy, source=prepare_source(prompt))
+ 
+     def _model_call(input_tokens: mx.array, input_embeddings: Optional[mx.array]):
+         if input_embeddings is not None:
