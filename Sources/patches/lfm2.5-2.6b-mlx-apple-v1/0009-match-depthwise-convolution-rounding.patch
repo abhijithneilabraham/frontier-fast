@@ -1,0 +1,16 @@
+diff --git a/mlx_lm/models/lfm2.py b/mlx_lm/models/lfm2.py
+--- a/mlx_lm/models/lfm2.py
++++ b/mlx_lm/models/lfm2.py
+@@ -29,7 +29,11 @@
+         T Bx = Bb * xx; uint st_base = b * 2 * H;
+         T s0 = state[st_base + h]; T s1 = state[st_base + H + h];
+         T w0 = conv_w[h*3+0]; T w1 = conv_w[h*3+1]; T w2 = conv_w[h*3+2];
+-        y[b*H+h] = Cc*(w0*s0+w1*s1+w2*Bx);
++        // Depthwise conv accumulates in float and rounds before the output gate.
++        float sum = float(w0) * float(s0);
++        sum = metal::fma(float(w1), float(s1), sum);
++        sum = metal::fma(float(w2), float(Bx), sum);
++        y[b*H+h] = Cc * T(sum);
+         new_state[st_base+h] = s1; new_state[st_base+H+h] = Bx;
+     """,
+ )
